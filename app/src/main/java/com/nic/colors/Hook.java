@@ -18,6 +18,7 @@ public class Hook implements IXposedHookLoadPackage {
             case "org.telegram.messenger":
             case "org.telegram.messenger.web":
             case "org.thunderdog.challegram":
+            case "fork.risin42.nagramx":     // Nagram X Fork
                 return 0xFF2AABEE;           // Telegram blue
             case "com.whatsapp":
             case "com.whatsapp.w4b":
