@@ -77,7 +77,7 @@ public class Hook implements IXposedHookLoadPackage {
             boolean tint = n.equals("setStaticDrawableColor") || n.equals("updateIconColor")
                     || n.equals("onDarkChanged") || n.equals("setDecorColor")
                     || (n.equals("set") && m.getParameterTypes().length == 1)
-                    || n.equals("setImageDrawable") || n.equals("onDraw");
+                    || n.equals("setImageDrawable");
             if (!tint) continue;
             try {
                 XposedBridge.hookMethod(m, new XC_MethodHook() {
