@@ -1,96 +1,65 @@
 package com.nic.colors;
 
-import android.content.res.Resources;
 import android.graphics.Bitmap;
-import android.graphics.Canvas;
-import android.graphics.PorterDuff;
-import android.graphics.Rect;
+import android.graphics.BitmapFactory;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.widget.ImageView;
 
-import java.lang.reflect.Method;
+import java.io.InputStream;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
+import de.robv.android.xposed.IXposedHookZygoteInit;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
-/** Keeps selected apps' status bar notification icons colored instead of the global white tint. */
-public class Hook implements IXposedHookLoadPackage {
+/** Replaces selected apps' status bar notification icons with custom transparent icons. */
+public class Hook implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     private static final String VIEW = "com.android.systemui.statusbar.StatusBarIconView";
+    private static String modulePath;
+    private static final Map<String, Bitmap> CACHE = new HashMap<>();
 
-    // Outline look: set false to keep the solid filled icons.
-    private static final boolean OUTLINE = true;
-    private static final int SIZE = 96;      // render size of the outline bitmap
-    private static final int STROKE = 5;     // outline thickness in px at SIZE (≈2.5px on screen)
-
-    /** Marker so we never outline our own result twice. */
-    private static class Ring extends BitmapDrawable {
-        Ring(Resources r, Bitmap b) { super(r, b); }
-    }
-
-    /** Turns a filled monochrome icon into its outline (transparent inside). */
-    private static Drawable outline(Resources res, Drawable d) {
-        if (d == null || d instanceof Ring) return d;
-        try {
-            Bitmap bmp = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888);
-            Canvas cv = new Canvas(bmp);
-            Rect old = d.copyBounds();
-            d.setBounds(0, 0, SIZE, SIZE);
-            d.draw(cv);
-            d.setBounds(old);
-            int[] px = new int[SIZE * SIZE];
-            bmp.getPixels(px, 0, SIZE, 0, 0, SIZE, SIZE);
-            int[] a = new int[SIZE * SIZE];
-            for (int i = 0; i < px.length; i++) a[i] = px[i] >>> 24;
-            int[] tmp = new int[a.length], er = new int[a.length];
-            // separable min-filter = erosion
-            for (int y = 0; y < SIZE; y++) for (int x = 0; x < SIZE; x++) {
-                int m = 255;
-                for (int k = -STROKE; k <= STROKE; k++) {
-                    int xx = x + k; int v = (xx < 0 || xx >= SIZE) ? 0 : a[y * SIZE + xx];
-                    if (v < m) m = v;
-                }
-                tmp[y * SIZE + x] = m;
-            }
-            for (int y = 0; y < SIZE; y++) for (int x = 0; x < SIZE; x++) {
-                int m = 255;
-                for (int k = -STROKE; k <= STROKE; k++) {
-                    int yy = y + k; int v = (yy < 0 || yy >= SIZE) ? 0 : tmp[yy * SIZE + x];
-                    if (v < m) m = v;
-                }
-                er[y * SIZE + x] = m;
-            }
-            int[] out = new int[a.length];
-            for (int i = 0; i < a.length; i++) {
-                int ra = Math.max(0, a[i] - er[i]);
-                out[i] = (ra << 24) | 0x00FFFFFF;      // white ring; color filter tints it
-            }
-            Bitmap ring = Bitmap.createBitmap(out, SIZE, SIZE, Bitmap.Config.ARGB_8888);
-            return new Ring(res, ring);
-        } catch (Throwable t) {
-            return d;
-        }
-    }
-
-    // Edit this table to add apps / change colors (0xAARRGGBB).
-    private static Integer colorFor(String pkg) {
+    /** Which bundled icon (assets/<name>.png) each app gets. Edit to add apps. */
+    private static String iconFor(String pkg) {
         if (pkg == null) return null;
         switch (pkg) {
             case "org.telegram.messenger":
             case "org.telegram.messenger.web":
             case "org.thunderdog.challegram":
-                return 0xFF2AABEE;           // Telegram blue
-            case "fork.risin42.nagramx":     // Nagram X Fork
-                return 0xFF9B5CF6;           // violet
+                return "telegram";
+            case "fork.risin42.nagramx":
+                return "nagramx";
             case "com.whatsapp":
             case "com.whatsapp.w4b":
-                return 0xFF25D366;           // WhatsApp green
+                return "whatsapp";
             default:
                 return null;
         }
+    }
+
+    @Override
+    public void initZygote(StartupParam startupParam) {
+        modulePath = startupParam.modulePath;
+    }
+
+    private static synchronized Bitmap load(String name) {
+        Bitmap b = CACHE.get(name);
+        if (b != null || modulePath == null) return b;
+        try (ZipFile zf = new ZipFile(modulePath)) {
+            ZipEntry e = zf.getEntry("assets/" + name + ".png");
+            if (e == null) return null;
+            try (InputStream in = zf.getInputStream(e)) {
+                b = BitmapFactory.decodeStream(in);
+            }
+            if (b != null) CACHE.put(name, b);
+        } catch (Throwable ignored) {}
+        return b;
     }
 
     private static String pkgOf(Object view) {
@@ -102,51 +71,45 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
-    /** Force the color directly on the ImageView, on top of whatever SystemUI did. */
-    private static void force(Object view, int col) {
-        try {
-            XposedHelpers.setIntField(view, "mDrawableColor", col);
-        } catch (Throwable ignored) {}
-        try {
-            ((ImageView) view).setColorFilter(col, PorterDuff.Mode.SRC_ATOP);
-        } catch (Throwable t) {
-        }
-    }
-
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
         if (!"com.android.systemui".equals(lp.packageName)) return;
         final Class<?> c = XposedHelpers.findClassIfExists(VIEW, lp.classLoader);
         if (c == null) return;
 
-        for (Method m : c.getDeclaredMethods()) {
-            final String n = m.getName();
-            boolean tint = n.equals("setStaticDrawableColor") || n.equals("updateIconColor")
+        // Swap in our icon whenever SystemUI sets the drawable.
+        try {
+            XposedHelpers.findAndHookMethod(ImageView.class, "setImageDrawable", Drawable.class, new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) {
+                    if (!c.isInstance(p.thisObject) || p.args[0] == null) return;
+                    if (p.args[0] instanceof Own) return;
+                    String name = iconFor(pkgOf(p.thisObject));
+                    if (name == null) return;
+                    Bitmap bmp = load(name);
+                    if (bmp != null) p.args[0] = new Own(((ImageView) p.thisObject).getResources(), bmp);
+                }
+            });
+        } catch (Throwable ignored) {}
+
+        // Remove the white tint SystemUI applies, so our own colors show.
+        for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
+            String n = m.getName();
+            if (!(n.equals("setStaticDrawableColor") || n.equals("updateIconColor")
                     || n.equals("onDarkChanged") || n.equals("setDecorColor")
-                    || (n.equals("set") && m.getParameterTypes().length == 1)
-                    || n.equals("setImageDrawable");
-            if (!tint) continue;
+                    || (n.equals("set") && m.getParameterTypes().length == 1))) continue;
             try {
                 XposedBridge.hookMethod(m, new XC_MethodHook() {
                     @Override protected void afterHookedMethod(MethodHookParam p) {
-                        String pkg = pkgOf(p.thisObject);
-                        Integer col = colorFor(pkg);
-                        if (col != null) force(p.thisObject, col);
+                        if (iconFor(pkgOf(p.thisObject)) == null) return;
+                        try { ((ImageView) p.thisObject).setColorFilter(null); } catch (Throwable ignored) {}
                     }
                 });
             } catch (Throwable ignored) {}
         }
-        if (OUTLINE) {
-            try {
-                XposedHelpers.findAndHookMethod(ImageView.class, "setImageDrawable", Drawable.class, new XC_MethodHook() {
-                    @Override protected void beforeHookedMethod(MethodHookParam p) {
-                        if (!c.isInstance(p.thisObject) || p.args[0] == null) return;
-                        String pkg = pkgOf(p.thisObject);
-                        if (colorFor(pkg) == null) return;
-                        p.args[0] = outline(((ImageView) p.thisObject).getResources(), (Drawable) p.args[0]);
-                    }
-                });
-            } catch (Throwable ignored) {}
-        }
+    }
+
+    /** Marker so our own drawable is never replaced twice. */
+    private static class Own extends BitmapDrawable {
+        Own(android.content.res.Resources r, Bitmap b) { super(r, b); }
     }
 }
