@@ -10,8 +10,6 @@ import android.graphics.drawable.Drawable;
 import android.widget.ImageView;
 
 import java.lang.reflect.Method;
-import java.util.HashSet;
-import java.util.Set;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -22,7 +20,6 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 /** Keeps selected apps' status bar notification icons colored instead of the global white tint. */
 public class Hook implements IXposedHookLoadPackage {
     private static final String VIEW = "com.android.systemui.statusbar.StatusBarIconView";
-    private static final Set<String> SEEN = new HashSet<>();
 
     // Outline look: set false to keep the solid filled icons.
     private static final boolean OUTLINE = true;
@@ -74,7 +71,6 @@ public class Hook implements IXposedHookLoadPackage {
             Bitmap ring = Bitmap.createBitmap(out, SIZE, SIZE, Bitmap.Config.ARGB_8888);
             return new Ring(res, ring);
         } catch (Throwable t) {
-            XposedBridge.log("NIC: outline failed: " + t);
             return d;
         }
     }
@@ -102,15 +98,7 @@ public class Hook implements IXposedHookLoadPackage {
             Object icon = XposedHelpers.getObjectField(view, "mIcon");
             return icon == null ? null : (String) XposedHelpers.getObjectField(icon, "pkg");
         } catch (Throwable t) {
-            XposedBridge.log("NIC: pkgOf failed: " + t);
             return null;
-        }
-    }
-
-    private static void log(String where, Object view, String pkg) {
-        synchronized (SEEN) {
-            if (SEEN.add(where + ":" + pkg)) XposedBridge.log("NIC: " + where + " pkg=" + pkg
-                    + (colorFor(pkg) != null ? " (MATCH)" : ""));
         }
     }
 
@@ -122,18 +110,15 @@ public class Hook implements IXposedHookLoadPackage {
         try {
             ((ImageView) view).setColorFilter(col, PorterDuff.Mode.SRC_ATOP);
         } catch (Throwable t) {
-            XposedBridge.log("NIC: force failed: " + t);
         }
     }
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
         if (!"com.android.systemui".equals(lp.packageName)) return;
-        XposedBridge.log("NIC: loaded in SystemUI");
         final Class<?> c = XposedHelpers.findClassIfExists(VIEW, lp.classLoader);
-        if (c == null) { XposedBridge.log("NIC: StatusBarIconView not found"); return; }
+        if (c == null) return;
 
-        int hooked = 0;
         for (Method m : c.getDeclaredMethods()) {
             final String n = m.getName();
             boolean tint = n.equals("setStaticDrawableColor") || n.equals("updateIconColor")
@@ -145,16 +130,11 @@ public class Hook implements IXposedHookLoadPackage {
                 XposedBridge.hookMethod(m, new XC_MethodHook() {
                     @Override protected void afterHookedMethod(MethodHookParam p) {
                         String pkg = pkgOf(p.thisObject);
-                        log(n, p.thisObject, pkg);
                         Integer col = colorFor(pkg);
                         if (col != null) force(p.thisObject, col);
                     }
                 });
-                hooked++;
-                XposedBridge.log("NIC: hooked " + m);
-            } catch (Throwable t) {
-                XposedBridge.log("NIC: hook failed " + m + " : " + t);
-            }
+            } catch (Throwable ignored) {}
         }
         if (OUTLINE) {
             try {
@@ -166,10 +146,7 @@ public class Hook implements IXposedHookLoadPackage {
                         p.args[0] = outline(((ImageView) p.thisObject).getResources(), (Drawable) p.args[0]);
                     }
                 });
-                XposedBridge.log("NIC: outline hook installed");
-            } catch (Throwable t) { XposedBridge.log("NIC: outline hook failed: " + t); }
+            } catch (Throwable ignored) {}
         }
-        XposedBridge.log("NIC: hooked " + hooked + " methods");
-        for (java.lang.reflect.Field f : c.getDeclaredFields()) XposedBridge.log("NIC field: " + f);
     }
 }
