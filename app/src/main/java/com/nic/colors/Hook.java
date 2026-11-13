@@ -1,12 +1,16 @@
 package com.nic.colors;
 
+import android.content.res.ColorStateList;
+import android.content.res.Resources;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.ColorFilter;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.widget.ImageView;
 
 import java.io.InputStream;
+import java.lang.reflect.Method;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.zip.ZipEntry;
@@ -19,97 +23,205 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
-/** Replaces selected apps' status bar notification icons with custom transparent icons. */
-public class Hook implements IXposedHookLoadPackage, IXposedHookZygoteInit {
-    private static final String VIEW = "com.android.systemui.statusbar.StatusBarIconView";
-    private static String modulePath;
-    private static final Map<String, Bitmap> CACHE = new HashMap<>();
+/**
+ * Replaces the small status bar icons of Telegram, WhatsApp and NagramX with
+ * the bundled PNGs and stops SystemUI from tinting them.
+ * Patched for Android 14 (Motorola SystemUI): StatusBarIconView.onDarkChanged
+ * now calls ImageView.setImageTintList, so tint list AND color filter are cleared.
+ */
+public class Hook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
 
-    /** Which bundled icon (assets/<name>.png) each app gets. Edit to add apps. */
-    private static String iconFor(String pkg) {
-        if (pkg == null) return null;
-        switch (pkg) {
-            case "org.telegram.messenger":
-            case "org.telegram.messenger.web":
-            case "org.thunderdog.challegram":
-                return "telegram";
-            case "fork.risin42.nagramx":
-                return "nagramx";
-            case "com.whatsapp":
-            case "com.whatsapp.w4b":
-                return "whatsapp";
-            default:
-                return null;
-        }
+    private static final String TAG = "[NotifIconColors] ";
+    private static final String SYSTEMUI = "com.android.systemui";
+    private static final String ICON_VIEW = "com.android.systemui.statusbar.StatusBarIconView";
+
+    private static final Map<String, String> PKG = new HashMap<>();
+    static {
+        PKG.put("org.telegram.messenger", "telegram");
+        PKG.put("org.telegram.messenger.web", "telegram");
+        PKG.put("org.thunderdog.challegram", "telegram");
+        PKG.put("com.whatsapp", "whatsapp");
+        PKG.put("com.whatsapp.w4b", "whatsapp");
+        PKG.put("fork.risin42.nagramx", "nagramx");
     }
+
+    private static final Map<String, Bitmap> RAW = new HashMap<>();
+    private static final Map<String, Bitmap> SCALED = new HashMap<>();
+
+    private static String modulePath;
+    private static volatile Class<?> viewClass;
 
     @Override
     public void initZygote(StartupParam startupParam) {
         modulePath = startupParam.modulePath;
     }
 
-    private static synchronized Bitmap load(String name) {
-        Bitmap b = CACHE.get(name);
-        if (b != null || modulePath == null) return b;
-        try (ZipFile zf = new ZipFile(modulePath)) {
-            ZipEntry e = zf.getEntry("assets/" + name + ".png");
-            if (e == null) return null;
-            try (InputStream in = zf.getInputStream(e)) {
-                b = BitmapFactory.decodeStream(in);
+    @Override
+    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
+        if (!SYSTEMUI.equals(lp.packageName)) return;
+
+        Class<?> c = XposedHelpers.findClassIfExists(ICON_VIEW, lp.classLoader);
+        if (c == null) {
+            XposedBridge.log(TAG + "StatusBarIconView not found");
+            return;
+        }
+        viewClass = c;
+
+        // 1) swap the drawable (method lives in AnimatedImageView / ImageView, so walk up)
+        try {
+            Method m = findInHierarchy(c, "setImageDrawable", Drawable.class);
+            if (m != null) {
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam p) {
+                        if (p.args[0] == null || !viewClass.isInstance(p.thisObject)) return;
+                        String name = assetFor(p.thisObject);
+                        if (name == null) return;
+                        Drawable d = drawable((ImageView) p.thisObject, name);
+                        if (d != null) p.args[0] = d;
+                    }
+
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        clean(p.thisObject);
+                    }
+                });
+            } else {
+                XposedBridge.log(TAG + "setImageDrawable not found");
             }
-            if (b != null) CACHE.put(name, b);
-        } catch (Throwable ignored) {}
-        return b;
+        } catch (Throwable t) {
+            XposedBridge.log(t);
+        }
+
+        // 2) never let SystemUI tint / filter our icons
+        try {
+            XposedHelpers.findAndHookMethod(ImageView.class, "setColorFilter", ColorFilter.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam p) {
+                            if (viewClass != null && viewClass.isInstance(p.thisObject)
+                                    && assetFor(p.thisObject) != null) {
+                                p.args[0] = null;
+                            }
+                        }
+                    });
+        } catch (Throwable t) {
+            XposedBridge.log(t);
+        }
+        try {
+            XposedHelpers.findAndHookMethod(ImageView.class, "setImageTintList", ColorStateList.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam p) {
+                            if (viewClass != null && viewClass.isInstance(p.thisObject)
+                                    && assetFor(p.thisObject) != null) {
+                                p.args[0] = null;
+                            }
+                        }
+                    });
+        } catch (Throwable t) {
+            XposedBridge.log(t);
+        }
+
+        // 3) belt and braces: clear again after the SystemUI color methods ran
+        XC_MethodHook cleaner = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                clean(p.thisObject);
+            }
+        };
+        String[] names = {"updateIconColor", "setStaticDrawableColor", "setDecorColor", "onDarkChanged"};
+        for (String n : names) {
+            try {
+                XposedBridge.hookAllMethods(c, n, cleaner);
+            } catch (Throwable t) {
+                XposedBridge.log(t);
+            }
+        }
+        XposedBridge.log(TAG + "hooked StatusBarIconView");
     }
 
-    private static String pkgOf(Object view) {
+    // ---------------------------------------------------------------- helpers
+
+    private static Method findInHierarchy(Class<?> c, String name, Class<?>... params) {
+        for (; c != null; c = c.getSuperclass()) {
+            try {
+                return c.getDeclaredMethod(name, params);
+            } catch (NoSuchMethodException ignored) {
+            }
+        }
+        return null;
+    }
+
+    /** Asset name for this icon view, or null if it is not one of our apps. */
+    private static String assetFor(Object view) {
         try {
             Object icon = XposedHelpers.getObjectField(view, "mIcon");
-            return icon == null ? null : (String) XposedHelpers.getObjectField(icon, "pkg");
+            if (icon == null) return null;
+            Object pkg = XposedHelpers.getObjectField(icon, "pkg");
+            return pkg == null ? null : PKG.get((String) pkg);
         } catch (Throwable t) {
             return null;
         }
     }
 
-    @Override
-    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
-        if (!"com.android.systemui".equals(lp.packageName)) return;
-        final Class<?> c = XposedHelpers.findClassIfExists(VIEW, lp.classLoader);
-        if (c == null) return;
-
-        // Swap in our icon whenever SystemUI sets the drawable.
+    private static void clean(Object view) {
         try {
-            XposedHelpers.findAndHookMethod(ImageView.class, "setImageDrawable", Drawable.class, new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
-                    if (!c.isInstance(p.thisObject) || p.args[0] == null) return;
-                    if (p.args[0] instanceof Own) return;
-                    String name = iconFor(pkgOf(p.thisObject));
-                    if (name == null) return;
-                    Bitmap bmp = load(name);
-                    if (bmp != null) p.args[0] = new Own(((ImageView) p.thisObject).getResources(), bmp);
-                }
-            });
-        } catch (Throwable ignored) {}
-
-        // Remove the white tint SystemUI applies, so our own colors show.
-        for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
-            String n = m.getName();
-            if (!(n.equals("setStaticDrawableColor") || n.equals("updateIconColor")
-                    || n.equals("onDarkChanged") || n.equals("setDecorColor")
-                    || (n.equals("set") && m.getParameterTypes().length == 1))) continue;
-            try {
-                XposedBridge.hookMethod(m, new XC_MethodHook() {
-                    @Override protected void afterHookedMethod(MethodHookParam p) {
-                        if (iconFor(pkgOf(p.thisObject)) == null) return;
-                        try { ((ImageView) p.thisObject).setColorFilter(null); } catch (Throwable ignored) {}
-                    }
-                });
-            } catch (Throwable ignored) {}
+            if (viewClass == null || !viewClass.isInstance(view) || assetFor(view) == null) return;
+            ImageView v = (ImageView) view;
+            v.setColorFilter((ColorFilter) null);
+            v.setImageTintList(null);
+        } catch (Throwable t) {
+            XposedBridge.log(t);
         }
     }
 
-    /** Marker so our own drawable is never replaced twice. */
-    private static class Own extends BitmapDrawable {
-        Own(android.content.res.Resources r, Bitmap b) { super(r, b); }
+    private static Bitmap raw(String name) {
+        synchronized (RAW) {
+            Bitmap b = RAW.get(name);
+            if (b != null || modulePath == null) return b;
+            try (ZipFile zf = new ZipFile(modulePath)) {
+                ZipEntry e = zf.getEntry("assets/" + name + ".png");
+                if (e != null) {
+                    try (InputStream in = zf.getInputStream(e)) {
+                        b = BitmapFactory.decodeStream(in);
+                    }
+                }
+            } catch (Throwable t) {
+                XposedBridge.log(t);
+            }
+            if (b != null) RAW.put(name, b);
+            return b;
+        }
+    }
+
+    private static Drawable drawable(ImageView v, String name) {
+        try {
+            Resources res = v.getResources();
+            int size = 0;
+            try {
+                size = XposedHelpers.getIntField(v, "mStatusBarIconSize");
+            } catch (Throwable ignored) {
+            }
+            if (size <= 0) size = Math.round(res.getDisplayMetrics().density * 24f);
+
+            Bitmap src = raw(name);
+            if (src == null) return null;
+
+            String key = name + "@" + size;
+            Bitmap scaled;
+            synchronized (SCALED) {
+                scaled = SCALED.get(key);
+                if (scaled == null) {
+                    scaled = Bitmap.createScaledBitmap(src, size, size, true);
+                    scaled.setDensity(res.getDisplayMetrics().densityDpi);
+                    SCALED.put(key, scaled);
+                }
+            }
+            return new BitmapDrawable(res, scaled);
+        } catch (Throwable t) {
+            XposedBridge.log(t);
+            return null;
+        }
     }
 }

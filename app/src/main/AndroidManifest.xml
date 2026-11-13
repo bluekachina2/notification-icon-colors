@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <application android:label="Notification Icon Colors" android:allowBackup="false">
+    <application
+        android:label="Notification Icon Colors"
+        android:allowBackup="false">
         <meta-data android:name="xposedmodule" android:value="true" />
-        <meta-data android:name="xposeddescription" android:value="Colors Telegram/WhatsApp status bar notification icons" />
-        <meta-data android:name="xposedminversion" android:value="93" />
+        <meta-data android:name="xposeddescription" android:value="Telegram, WhatsApp and NagramX status bar notification icons (Android 14 / Motorola SystemUI)" />
+        <meta-data android:name="xposedminversion" android:value="82" />
         <meta-data android:name="xposedscope" android:resource="@array/scope" />
     </application>
 </manifest>
